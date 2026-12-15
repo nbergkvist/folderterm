@@ -2,7 +2,7 @@ import AppKit
 import Carbon.HIToolbox
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     var main: MainWindowController!
     private var hotKey: GlobalHotKey?
 
@@ -81,6 +81,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Hide FolderTerm", #selector(NSApplication.hide(_:)), "h"),
             item("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
             item("Show All", #selector(NSApplication.unhideAllApplications(_:))),
+            .separator(),
+            item("Notify About New Review Requests", #selector(toggleReviewNotifications)),
             .separator(),
             item("Quit FolderTerm", #selector(NSApplication.terminate(_:)), "q"),
         ])
@@ -182,4 +184,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func shutDownIOSSimulators() { main.shutDownIOSSimulators() }
     @objc func stopAndroidEmulators() { main.stopAndroidEmulators() }
     @objc func closeAllDevices() { main.closeAllDevices() }
+    @objc func toggleReviewNotifications() { main.toggleReviewNotifications() }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(toggleReviewNotifications) {
+            item.state = main?.notifyReviewRequests == true ? .on : .off
+        }
+        return true
+    }
 }

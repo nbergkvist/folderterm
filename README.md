@@ -36,6 +36,7 @@ A macOS terminal that groups your shells by project. Each project in the sidebar
 
 - **node / gh / aws:** the Node version, GitHub account and AWS profile of the active shell. Click to refresh.
 - **My PRs / To review:** your open pull requests, and the ones that wait for your review. The counts come from the `gh` CLI. Click a count for the list, and click a pull request to open it on GitHub.
+- **Review notifications:** a macOS notification appears when a new pull request shows up in your review list. Click it to open the pull request. Turn it on or off in **FolderTerm → Notify About New Review Requests**, or in the **To review** menu. FolderTerm checks every two minutes.
 - **Simulators and emulators:** booted iOS simulators and running Android emulators show up on the right. Click one to shut it down. ⌥⌘K closes all of them.
 
 ### Comes back where you left it

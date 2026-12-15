@@ -60,6 +60,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         selectFolder(state.selectedFolderID!)
 
         refreshDevices()
+        Notifier.shared.start()
+        if notifyReviewRequests { Notifier.shared.requestPermission() }
         refreshPRs()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
@@ -599,14 +601,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
                     guard let self else { return }
                     self.prFetchRunning = false
                     // Keep the last good list if a fetch fails (offline, gh hiccup).
-                    guard let snap, snap != self.prs else { return }
+                    guard let snap else { return }
+                    self.notifyNewReviewRequests(snap)
+                    guard snap != self.prs else { return }
                     self.prs = snap
                     self.statusBar.showPRs([
                         (.init(label: "My PRs", detail: "Your open pull requests") { [weak self] in
                             self?.prMenu(self?.prs?.mine ?? [], all: "https://github.com/pulls") ?? NSMenu()
                         }, snap.mine.count, false),
                         (.init(label: "To review", detail: "Open PRs where you are a requested reviewer, not yet approved") { [weak self] in
-                            self?.prMenu(self?.prs?.toReview ?? [], all: "https://github.com/pulls/review-requested") ?? NSMenu()
+                            self?.prMenu(self?.prs?.toReview ?? [], all: "https://github.com/pulls/review-requested", reviews: true) ?? NSMenu()
                         }, snap.toReview.count, true),
                     ])
                 }
@@ -614,7 +618,30 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         }
     }
 
-    private func prMenu(_ list: [PullRequest], all: String) -> NSMenu {
+    var notifyReviewRequests: Bool { state.notifyReviewRequests ?? true }
+
+    @objc func toggleReviewNotifications() {
+        state.notifyReviewRequests = !notifyReviewRequests
+        if notifyReviewRequests { Notifier.shared.requestPermission() }
+        scheduleSave()
+    }
+
+    /// Posts a notification for each review request that wasn't in the previous fetch.
+    /// The first fetch ever only records what is there, so you aren't flooded on first launch.
+    private func notifyNewReviewRequests(_ snap: PRSnapshot) {
+        let urls = snap.toReview.map(\.url)
+        if let seen = state.seenReviewPRs, notifyReviewRequests {
+            for pr in snap.toReview where !seen.contains(pr.url) {
+                Notifier.shared.notifyReviewRequested(pr)
+            }
+        }
+        if state.seenReviewPRs != urls {
+            state.seenReviewPRs = urls
+            scheduleSave()
+        }
+    }
+
+    private func prMenu(_ list: [PullRequest], all: String, reviews: Bool = false) -> NSMenu {
         let m = NSMenu()
         m.autoenablesItems = false
         if list.isEmpty {
@@ -631,6 +658,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         m.addItem(.separator())
         m.addItem(ClosureMenuItem("Open on GitHub") { Self.open(all) })
         m.addItem(ClosureMenuItem("Refresh") { [weak self] in self?.refreshPRs() })
+        if reviews {
+            let notify = ClosureMenuItem("Notify About New Review Requests") { [weak self] in self?.toggleReviewNotifications() }
+            notify.state = notifyReviewRequests ? .on : .off
+            m.addItem(notify)
+        }
         return m
     }
 
