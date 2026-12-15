@@ -43,6 +43,7 @@ final class PillView: NSView {
         b.toolTip = closeToolTip
         addSubview(b)
         closeButton = b
+        updateClose()
         needsLayout = true
     }
 
