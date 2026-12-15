@@ -13,6 +13,18 @@ final class PillView: NSView {
     var onDoubleClick: (() -> Void)?
     var onClose: (() -> Void)? { didSet { setupClose() } }
     var closeToolTip: String? { didSet { closeButton?.toolTip = closeToolTip } }
+    /// Short labeled status ("▶ :5173", "✻ waiting") at the right of the pill.
+    struct Badge: Equatable {
+        var text: String
+        var color: NSColor
+        var bold = false
+    }
+    var badges: [Badge] = [] { didSet { if badges != oldValue { rebuildBadges() } } }
+    /// Dim second line (git state or path). Pills with a subtitle are two lines tall.
+    var subtitle: String? { didSet { subLabel.stringValue = subtitle ?? ""; subLabel.isHidden = subtitle == nil; needsLayout = true } }
+    private let subLabel = NSTextField(labelWithString: "")
+    private var badgeLabels: [NSTextField] = []
+    static let twoLineHeight: CGFloat = 46
     var contextMenu: (() -> NSMenu?)?
     var onMiddleClick: (() -> Void)?
 
@@ -26,6 +38,23 @@ final class PillView: NSView {
         label.alignment = centered ? .center : .left
         label.cell?.truncatesLastVisibleLine = true
         addSubview(label)
+        subLabel.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        subLabel.textColor = Theme.dimText.withAlphaComponent(0.75)
+        subLabel.lineBreakMode = .byTruncatingMiddle   // keep the ±/↑ counts at the end visible
+        subLabel.isHidden = true
+        addSubview(subLabel)
+    }
+
+    private func rebuildBadges() {
+        badgeLabels.forEach { $0.removeFromSuperview() }
+        badgeLabels = badges.map { b in
+            let l = NSTextField(labelWithString: b.text)
+            l.font = NSFont.systemFont(ofSize: 11, weight: b.bold ? .bold : .medium)
+            l.textColor = b.color
+            addSubview(l)
+            return l
+        }
+        needsLayout = true
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -59,9 +88,33 @@ final class PillView: NSView {
         let inset: CGFloat = 12
         let closeW: CGFloat = closeButton == nil ? 0 : 18
         let h = label.intrinsicContentSize.height
-        label.frame = NSRect(x: inset, y: (bounds.height - h) / 2,
-                             width: max(0, bounds.width - inset * 2 - closeW), height: h)
-        closeButton?.frame = NSRect(x: bounds.width - 8 - 16, y: (bounds.height - 16) / 2, width: 16, height: 16)
+        let twoLines = subtitle != nil
+        // Badges sit at the right: on the second line of a two-line pill, else next to the title.
+        let badgeY: CGFloat
+        let lineY: CGFloat
+        if twoLines {
+            lineY = 7
+            badgeY = lineY + h + 2
+        } else {
+            lineY = (bounds.height - h) / 2
+            badgeY = lineY
+        }
+        var right = bounds.width - inset - (twoLines ? 0 : closeW)
+        for l in badgeLabels.reversed() {
+            let s = l.intrinsicContentSize
+            right -= s.width
+            l.frame = NSRect(x: right, y: badgeY + (h - s.height) / 2 - (twoLines ? 1 : 0), width: s.width, height: s.height)
+            right -= 8
+        }
+        if twoLines {
+            label.frame = NSRect(x: inset, y: lineY, width: max(0, bounds.width - inset * 2 - closeW), height: h)
+            let sh = subLabel.intrinsicContentSize.height
+            subLabel.frame = NSRect(x: inset, y: badgeY + (h - sh) / 2 - 1, width: max(0, right - inset), height: sh)
+        } else {
+            label.frame = NSRect(x: inset, y: lineY, width: max(0, right - inset), height: h)
+        }
+        let closeY = twoLines ? lineY + (h - 16) / 2 : (bounds.height - 16) / 2
+        closeButton?.frame = NSRect(x: bounds.width - 8 - 16, y: closeY, width: 16, height: 16)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -145,8 +198,9 @@ final class SidebarView: FlippedView {
         let w = scroll.contentSize.width
         var y: CGFloat = 4
         for p in pills {
-            p.frame = NSRect(x: 12, y: y, width: w - 24, height: 34)
-            y += 34 + 8
+            let h: CGFloat = p.subtitle == nil ? 34 : PillView.twoLineHeight
+            p.frame = NSRect(x: 12, y: y, width: w - 24, height: h)
+            y += h + 8
         }
         content.frame = NSRect(x: 0, y: 0, width: w, height: max(y, scroll.contentSize.height))
     }
@@ -244,6 +298,8 @@ final class StatusBarView: FlippedView {
         var label: String
         var detail: String
         var menu: () -> NSMenu
+        /// Shown after the count, e.g. " · ✗1" for failing checks.
+        var suffix = ""
     }
 
     enum DevButton: Equatable {
@@ -253,6 +309,10 @@ final class StatusBarView: FlippedView {
 
     private var devLabel: NSTextField?
     private var devState: DevButton?
+    private var portLabel: NSTextField?
+    private var ports: [Int] = []
+    /// Click on node (0), gh (1) or aws (2); the label is passed to anchor a menu.
+    var onShellItemClick: ((Int, NSView) -> Void)?
     var onDevToggle: (() -> Void)?
     private var shellLabels: [NSTextField] = []
     private var deviceLabels: [(NSTextField, DeviceItem)] = []
@@ -306,6 +366,22 @@ final class StatusBarView: FlippedView {
         needsLayout = true
     }
 
+    /// Ports the running dev server listens on, shown as a link next to the stop button.
+    func showDevPorts(_ new: [Int]) {
+        guard new != ports else { return }
+        ports = new
+        portLabel?.removeFromSuperview()
+        portLabel = nil
+        if let first = new.first {
+            let text = new.map { ":\($0)" }.joined(separator: " ")
+            let l = Self.makeLabel(icon: "↗", iconColor: Theme.accent, iconSize: 11, text: text, textColor: Theme.accent)
+            l.toolTip = "Open http://localhost:\(first) in your browser"
+            addSubview(l)
+            portLabel = l
+        }
+        needsLayout = true
+    }
+
     func showDevices(_ items: [DeviceItem]) {
         deviceLabels.forEach { $0.0.removeFromSuperview() }
         deviceLabels = items.map { item in
@@ -323,7 +399,7 @@ final class StatusBarView: FlippedView {
         prLabels = items.map { entry in
             let active = entry.count > 0
             let iconColor = !active ? Theme.dimText.withAlphaComponent(0.6) : (entry.highlight ? Theme.ns(0xf3f99d) : Theme.accent)
-            let l = Self.makeLabel(icon: "⇅", iconColor: iconColor, iconSize: 11, text: "\(entry.item.label) \(entry.count)",
+            let l = Self.makeLabel(icon: "⇅", iconColor: iconColor, iconSize: 11, text: "\(entry.item.label) \(entry.count)\(entry.item.suffix)",
                                    textColor: active ? Theme.foreground : Theme.dimText.withAlphaComponent(0.7))
             l.toolTip = entry.item.detail + "\n(click for the list)"
             addSubview(l)
@@ -377,6 +453,7 @@ final class StatusBarView: FlippedView {
         var x: CGFloat = 14
         if let d = devLabel {
             x += place(d, x: x, maxW: 220) + 14
+            if let p = portLabel { x += place(p, x: x - 6, maxW: 140) + 8 }
             devSeparatorX = x - 7
             x += 8
         } else {
@@ -401,6 +478,14 @@ final class StatusBarView: FlippedView {
         let p = convert(event.locationInWindow, from: nil)
         if let d = devLabel, d.frame.insetBy(dx: -8, dy: -6).contains(p) {
             onDevToggle?()
+            return
+        }
+        if let l = portLabel, l.frame.insetBy(dx: -6, dy: -6).contains(p), let port = ports.first {
+            if let url = URL(string: "http://localhost:\(port)") { NSWorkspace.shared.open(url) }
+            return
+        }
+        if let i = shellLabels.firstIndex(where: { $0.frame.insetBy(dx: -6, dy: -6).contains(p) }), let handler = onShellItemClick {
+            handler(i, shellLabels[i])
             return
         }
         if let (l, item) = (prLabels + deviceLabels).first(where: { $0.0.frame.insetBy(dx: -6, dy: -6).contains(p) }) {

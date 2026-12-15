@@ -82,6 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             item("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
             item("Show All", #selector(NSApplication.unhideAllApplications(_:))),
             .separator(),
+            item("Settings…", #selector(showSettings), ","),
             item("Notify About New Review Requests", #selector(toggleReviewNotifications)),
             .separator(),
             item("Quit FolderTerm", #selector(NSApplication.terminate(_:)), "q"),
@@ -90,6 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         menu("Shell", [
             item("New Tab", #selector(newTab), "t"),
             item("New Folder…", #selector(newFolder), "n"),
+            item("Go to Project or Tab…", #selector(showQuickSwitcher), "p"),
             .separator(),
             item("Rename Tab…", #selector(renameTab), "r", [.command, .shift]),
             item("Start/Stop Dev Server", #selector(toggleDevServer), "r", [.command, .option]),
@@ -185,6 +187,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     @objc func stopAndroidEmulators() { main.stopAndroidEmulators() }
     @objc func closeAllDevices() { main.closeAllDevices() }
     @objc func toggleReviewNotifications() { main.toggleReviewNotifications() }
+    @objc func showSettings() { main.showSettings() }
+    @objc func showQuickSwitcher() { main.showQuickSwitcher() }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(toggleReviewNotifications) {

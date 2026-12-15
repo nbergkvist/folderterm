@@ -20,6 +20,21 @@ struct PullRequest: Equatable {
     var repo: String
     var isDraft: Bool
     var approved: Bool
+    /// APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED or nil.
+    var reviewDecision: String? = nil
+    /// Combined checks of the last commit: SUCCESS, FAILURE, ERROR, PENDING, EXPECTED or nil (no checks).
+    var ci: String? = nil
+
+    var ciFailed: Bool { ci == "FAILURE" || ci == "ERROR" }
+    var ciPending: Bool { ci == "PENDING" || ci == "EXPECTED" }
+
+    /// ✓ / ✗ / ● in front of the title in the PR menu.
+    var ciSymbol: String {
+        if ciFailed { return "✗" }
+        if ciPending { return "●" }
+        if ci == "SUCCESS" { return "✓" }
+        return " "
+    }
 }
 
 struct PRSnapshot: Equatable {
@@ -66,7 +81,87 @@ final class StatusProbe: @unchecked Sendable {
         let version = cached("node:\(real):\(mtime)", ttl: 86400) {
             run(path, ["--version"], env: env)?.out.trimmingCharacters(in: .whitespacesAndNewlines) ?? "?"
         }
+        if let wanted = Self.wantedNode(from: env["PWD"]), !Self.nodeVersion(version, satisfies: wanted.spec) {
+            return StatusItem(label: "node \(version) ≠ \(wanted.spec)",
+                              detail: "This project asks for Node \(wanted.spec) (\(wanted.source)), but this shell has \(version).\nRun nvm use (or your version manager) to switch.\n\(path)",
+                              level: .warn)
+        }
         return StatusItem(label: "node \(version)", detail: path, level: .ok)
+    }
+
+    /// The Node version a project asks for: the nearest .nvmrc, .node-version, .tool-versions
+    /// or package.json "engines.node", searching up from `dir` (stopping at home).
+    static func wantedNode(from dir: String?) -> (spec: String, source: String)? {
+        guard var d = dir.map({ ($0 as NSString).standardizingPath }) else { return nil }
+        let home = NSHomeDirectory()
+        let fm = FileManager.default
+        func read(_ f: String) -> String? { try? String(contentsOfFile: (d as NSString).appendingPathComponent(f), encoding: .utf8) }
+        // Walk up to the filesystem root, but not past home.
+        while d != "/" && d != home && !d.isEmpty {
+            for f in [".nvmrc", ".node-version"] {
+                if let t = read(f)?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+                    let spec = t.hasPrefix("v") ? String(t.dropFirst()) : t
+                    // Aliases like lts/* or "node" can't be checked offline.
+                    if spec.first?.isNumber == true { return (spec, f) }
+                    return nil
+                }
+            }
+            if let t = read(".tool-versions") {
+                for line in t.split(separator: "\n") {
+                    let parts = line.split(separator: " ")
+                    if parts.count >= 2, parts[0] == "nodejs" || parts[0] == "node" { return (String(parts[1]), ".tool-versions") }
+                }
+            }
+            let pkg = (d as NSString).appendingPathComponent("package.json")
+            if fm.fileExists(atPath: pkg) {
+                if let data = fm.contents(atPath: pkg),
+                   let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                   let engines = j["engines"] as? [String: Any], let node = engines["node"] as? String {
+                    return (node.trimmingCharacters(in: .whitespaces), "package.json engines")
+                }
+                return nil   // the nearest package.json decides
+            }
+            d = (d as NSString).deletingLastPathComponent
+        }
+        return nil
+    }
+
+    /// Small semver check: "20", "20.11", "20.11.1", ">=18", "^20.2", "~20.11", "18.x", ">=18 <21", "18 || 20".
+    static func nodeVersion(_ version: String, satisfies spec: String) -> Bool {
+        func parts(_ s: String) -> [Int?] {
+            s.trimmingCharacters(in: CharacterSet(charactersIn: "v= ")).split(separator: ".").map { p in
+                p == "x" || p == "X" || p == "*" ? nil : Int(p.prefix { $0.isNumber })
+            }
+        }
+        let have = parts(version).map { $0 ?? 0 } + [0, 0, 0]
+        func cmp(_ a: [Int], _ b: [Int]) -> Int {
+            for i in 0..<3 where a[i] != b[i] { return a[i] < b[i] ? -1 : 1 }
+            return 0
+        }
+        func ok(_ comparator: String) -> Bool {
+            var c = comparator
+            var op = ""
+            for o in [">=", "<=", ">", "<", "^", "~", "="] where c.hasPrefix(o) { op = o; c.removeFirst(o.count); break }
+            let want = parts(c)
+            guard let major = want.first ?? nil else { return true }   // "*" / "x"
+            let full = want.map { $0 ?? 0 } + [0, 0, 0]
+            let given = want.prefix { $0 != nil }.count   // how many parts were pinned
+            switch op {
+            case ">=": return cmp(have, full) >= 0
+            case ">": return cmp(have, full) > 0
+            case "<=": return cmp(have, full) <= 0
+            case "<": return cmp(have, full) < 0
+            case "^": return have[0] == major && cmp(have, full) >= 0
+            case "~": return have[0] == major && (given < 2 || have[1] == full[1]) && cmp(have, full) >= 0
+            default:  // exact, with x / missing parts as wildcards
+                for i in 0..<given where have[i] != full[i] { return false }
+                return true
+            }
+        }
+        return spec.components(separatedBy: "||").contains { range in
+            let comps = range.split(separator: " ").map(String.init).filter { !$0.isEmpty }
+            return comps.isEmpty || comps.allSatisfy(ok)
+        }
     }
 
     // MARK: gh
@@ -119,7 +214,8 @@ final class StatusProbe: @unchecked Sendable {
       review: search(query: "is:open is:pr user-review-requested:@me archived:false sort:updated-desc", type: ISSUE, first: 50) { ...prs }
     }
     fragment prs on SearchResultItemConnection {
-      nodes { ... on PullRequest { number title url isDraft reviewDecision repository { nameWithOwner } } }
+      nodes { ... on PullRequest { number title url isDraft reviewDecision repository { nameWithOwner }
+        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } }
     }
     """
 
@@ -137,9 +233,12 @@ final class StatusProbe: @unchecked Sendable {
             return nodes.compactMap { n in
                 guard let number = n["number"] as? Int, let title = n["title"] as? String, let url = n["url"] as? String,
                       let repo = (n["repository"] as? [String: Any])?["nameWithOwner"] as? String else { return nil }
+                let decision = n["reviewDecision"] as? String
+                let commit = ((n["commits"] as? [String: Any])?["nodes"] as? [[String: Any]])?.first?["commit"] as? [String: Any]
+                let ci = (commit?["statusCheckRollup"] as? [String: Any])?["state"] as? String
                 return PullRequest(number: number, title: title, url: url, repo: repo,
                                    isDraft: n["isDraft"] as? Bool ?? false,
-                                   approved: (n["reviewDecision"] as? String) == "APPROVED")
+                                   approved: decision == "APPROVED", reviewDecision: decision, ci: ci)
             }
         }
         return PRSnapshot(mine: list("mine"), toReview: list("review").filter { !$0.approved })
@@ -162,9 +261,12 @@ final class StatusProbe: @unchecked Sendable {
         if let selected {
             if let p = profiles.first(where: { $0.name == selected }) {
                 if let exp = valid(p) {
+                    if exp.timeIntervalSinceNow < Self.awsSoon {
+                        return StatusItem(label: "aws \(selected) (until \(fmt.string(from: exp)))", detail: "AWS_PROFILE=\(selected) · SSO session ends at \(fmt.string(from: exp))\n(click to log in again)", level: .warn)
+                    }
                     return StatusItem(label: "aws \(selected)", detail: "AWS_PROFILE=\(selected) · SSO session valid until \(fmt.string(from: exp))", level: .ok)
                 }
-                return StatusItem(label: "aws \(selected) (expired)", detail: "AWS_PROFILE=\(selected) · SSO session expired — run: aws sso login --profile \(selected)", level: .warn)
+                return StatusItem(label: "aws \(selected) (expired)", detail: "AWS_PROFILE=\(selected) · SSO session expired\n(click to log in)", level: .warn)
             }
             return StatusItem(label: "aws \(selected)", detail: "AWS_PROFILE=\(selected) (not an SSO profile)", level: env["AWS_ACCESS_KEY_ID"] == "set" ? .ok : .warn)
         }
@@ -179,6 +281,18 @@ final class StatusProbe: @unchecked Sendable {
         let label = names.count <= 2 ? "aws " + names.joined(separator: ", ") : "aws \(names[0]) +\(names.count - 1)"
         let lines = active.map { "\($0.name) — valid until \(fmt.string(from: valid($0)!))" }
         return StatusItem(label: label, detail: "Active SSO profiles:\n" + lines.joined(separator: "\n"), level: .ok)
+    }
+
+    /// "About to expire" for the status bar and the warning notification.
+    static let awsSoon: TimeInterval = 15 * 60
+
+    /// SSO profiles and when their session ends (nil = logged out), for the login menu and expiry warnings.
+    static func awsProfileSessions(env: [String: String]) -> [(name: String, expires: Date?)] {
+        let configPath = (env["AWS_CONFIG_FILE"].flatMap { $0.isEmpty ? nil : $0 }) ?? (NSHomeDirectory() + "/.aws/config")
+        let tokens = awsValidSSOTokens()
+        return awsSSOProfiles(configPath: configPath).map { p in
+            (p.name, p.startURL.flatMap { tokens[normalizeURL($0)] })
+        }
     }
 
     /// Profiles that use SSO, with their start URL (directly or via an [sso-session]).

@@ -7,8 +7,8 @@ final class SplitView: NSSplitView {
 
 @MainActor
 final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitViewDelegate, TerminalSessionDelegate {
-    private(set) var state: AppState
-    private var sessions: [UUID: TerminalSession] = [:]
+    var state: AppState
+    var sessions: [UUID: TerminalSession] = [:]
 
     private let split = SplitView()
     private let sidebar = SidebarView(frame: .zero)
@@ -16,12 +16,25 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     private let tabBar = TabBarView(frame: .zero)
     private let container = TerminalContainer(frame: .zero)
     private let statusBar = StatusBarView(frame: .zero)
-    private let probe = StatusProbe()
+    let probe = StatusProbe()
     private var statusGeneration = 0
     private var devices = RunningDevices()
     private var deviceScanRunning = false
     private var prs: PRSnapshot?
     private var prFetchRunning = false
+    /// My PRs as of the previous fetch, to notice CI and review changes. nil until the first fetch.
+    var prevMine: [String: PullRequest]?
+
+    var gitInfo: [UUID: GitInfo] = [:]
+    var gitScanRunning = false
+    /// Ports each project's dev server listens on, by folder id.
+    var devPorts: [UUID: [Int]] = [:]
+    var portScanRunning = false
+    var portConflictShowing = false
+    var awsWarned: Set<String> = []
+    private var lastSidebarSignature = ""
+    private var settingsWindow: SettingsWindowController?
+    let switcher = QuickSwitcher()
 
     private var saveWork: DispatchWorkItem?
     private var pollTimer: Timer?
@@ -61,7 +74,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
 
         refreshDevices()
         Notifier.shared.start()
-        if notifyReviewRequests { Notifier.shared.requestPermission() }
+        Notifier.shared.onClick = { [weak self] info in self?.notificationClicked(info) }
+        if settings.wantsNotifications { Notifier.shared.requestPermission() }
+        refreshGit()
         refreshPRs()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
@@ -87,6 +102,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         rightPane.addSubview(statusBar)
         statusBar.onDevToggle = { [weak self] in self?.toggleDevServer() }
         statusBar.onClick = { [weak self] in self?.probe.invalidate(); self?.refreshStatus(); self?.refreshPRs() }
+        statusBar.onShellItemClick = { [weak self] index, view in self?.shellItemClicked(index, view) }
         rightPane.postsFrameChangedNotifications = true
         NotificationCenter.default.addObserver(self, selector: #selector(layoutRight),
                                                name: NSView.frameDidChangeNotification, object: rightPane)
@@ -116,13 +132,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
 
     // MARK: Lookup
 
-    private func folderIndex(_ id: UUID) -> Int? { state.folders.firstIndex { $0.id == id } }
+    func folderIndex(_ id: UUID) -> Int? { state.folders.firstIndex { $0.id == id } }
     private var currentFolderIndex: Int? { state.selectedFolderID.flatMap(folderIndex) }
     private var currentFolder: FolderModel? { currentFolderIndex.map { state.folders[$0] } }
-    private var currentTabID: UUID? { currentFolder?.selectedTabID }
+    var currentTabID: UUID? { currentFolder?.selectedTabID }
     var currentSession: TerminalSession? { currentTabID.flatMap { sessions[$0] } }
 
-    private func location(ofTab id: UUID) -> (Int, Int)? {
+    func location(ofTab id: UUID) -> (Int, Int)? {
         for (fi, f) in state.folders.enumerated() {
             if let ti = f.tabs.firstIndex(where: { $0.id == id }) { return (fi, ti) }
         }
@@ -140,7 +156,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         return s
     }
 
-    private func title(for tab: TabModel) -> String {
+    func title(for tab: TabModel) -> String {
         if let t = tab.customTitle, !t.isEmpty { return t }
         if let t = sessions[tab.id]?.terminalTitle { return t }
         let home = NSHomeDirectory()
@@ -155,7 +171,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         for (i, f) in state.folders.enumerated() {
             let p = PillView(title: f.name)
             p.isSelected = f.id == state.selectedFolderID
-            p.toolTip = f.path
+            let decor = sidebarDecor(f)
+            p.badges = decor.badges
+            p.subtitle = decor.subtitle
+            p.toolTip = decor.tip
             let id = f.id
             p.onClick = { [weak self] in self?.selectFolder(id) }
             p.onDoubleClick = { [weak self] in self?.renameFolder(id) }
@@ -168,17 +187,69 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         let newPill = PillView(title: "New…")
         newPill.dashed = true
         newPill.onClick = { [weak self] in self?.newFolder() }
+        lastSidebarSignature = sidebarSignature()
         pills.append(newPill)
         sidebar.setPills(pills)
     }
 
-    private func reloadTabBar() {
+    enum Badges {
+        static let claudeWorking = PillView.Badge(text: "✻", color: Theme.ns(0xffb86c).withAlphaComponent(0.8))
+        static let claudeWaiting = PillView.Badge(text: "✻ waiting", color: Theme.ns(0xff6ac1), bold: true)
+        static func dev(_ ports: [Int]) -> PillView.Badge {
+            PillView.Badge(text: ports.first.map { "▶ :\($0)" } ?? "▶ dev", color: Theme.ns(0x5af78e))
+        }
+    }
+
+    private func devRunning(_ f: FolderModel) -> Bool {
+        f.devTabID.flatMap { sessions[$0] }?.isBusy == true
+    }
+
+    /// What a project pill shows: git state as a dim second line, and badges for what you may act on.
+    private func sidebarDecor(_ f: FolderModel) -> (subtitle: String, badges: [PillView.Badge], tip: String) {
+        var badges: [PillView.Badge] = []
+        var lines = [f.path]
+        let claude = f.tabs.compactMap { sessions[$0.id]?.claudeState }
+        if claude.contains(.waiting) { badges.append(Badges.claudeWaiting); lines.append("✻ Claude Code is waiting for you") }
+        else if claude.contains(.working) { badges.append(Badges.claudeWorking); lines.append("✻ Claude Code is working") }
+        if devRunning(f) {
+            let ports = devPorts[f.id] ?? []
+            badges.append(Badges.dev(ports))
+            lines.append("▶ dev server running" + (ports.isEmpty ? "" : " on " + ports.map { ":\($0)" }.joined(separator: " ")))
+        }
+        let subtitle: String
+        if let g = gitInfo[f.id] {
+            subtitle = g.short
+            lines.append(g.summary + "  (± changed files, ↑ to push, ↓ to pull)")
+        } else {
+            subtitle = (f.path as NSString).abbreviatingWithTildeInPath
+        }
+        return (subtitle, badges, lines.joined(separator: "\n"))
+    }
+
+    private func sidebarSignature() -> String {
+        state.folders.map { f in
+            let d = sidebarDecor(f)
+            return "\(f.id)|\(d.subtitle)|\(d.badges.map(\.text).joined(separator: ","))|\(d.tip)"
+        }.joined(separator: "\n")
+    }
+
+    /// Rebuilds the sidebar only when a pill's dots or tooltip would change.
+    func refreshSidebarIfNeeded() {
+        if sidebarSignature() != lastSidebarSignature { reloadSidebar() }
+    }
+
+    func reloadTabBar() {
         guard let folder = currentFolder else { return }
         var pills: [PillView] = []
         for (i, t) in folder.tabs.enumerated() {
             let p = PillView(title: title(for: t))
             p.isSelected = t.id == folder.selectedTabID
             p.toolTip = t.cwd
+            switch sessions[t.id]?.claudeState {
+            case .working?: p.badges = [Badges.claudeWorking]; p.toolTip = t.cwd + "\n✻ Claude Code is working"
+            case .waiting?: p.badges = [Badges.claudeWaiting]; p.toolTip = t.cwd + "\n✻ Claude Code is waiting for you"
+            case nil: break
+            }
             let id = t.id
             p.onClick = { [weak self] in self?.selectTab(id) }
             p.onDoubleClick = { [weak self] in self?.renameTab(id) }
@@ -408,11 +479,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         let script = currentDevScript()
         if let id = state.folders[fi].devTabID, let s = sessions[id], s.isBusy {
             statusBar.showDevButton(.running(command: script?.command ?? "dev server"))
+            statusBar.showDevPorts(devPorts[state.folders[fi].id] ?? [])
+            return
         } else if let script {
             statusBar.showDevButton(.start(command: script.command))
         } else {
             statusBar.showDevButton(nil)
         }
+        statusBar.showDevPorts([])
     }
 
     @objc func toggleDevServer() {
@@ -446,7 +520,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         }
     }
 
-    private static func shellQuote(_ s: String) -> String {
+    static func shellQuote(_ s: String) -> String {
         "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
@@ -603,12 +677,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
                     // Keep the last good list if a fetch fails (offline, gh hiccup).
                     guard let snap else { return }
                     self.notifyNewReviewRequests(snap)
+                    self.notifyMyPRChanges(snap)
                     guard snap != self.prs else { return }
                     self.prs = snap
+                    let failing = snap.mine.filter(\.ciFailed).count
                     self.statusBar.showPRs([
-                        (.init(label: "My PRs", detail: "Your open pull requests") { [weak self] in
+                        (.init(label: "My PRs",
+                               detail: "Your open pull requests" + (failing > 0 ? " — \(failing) with failing checks" : ""),
+                               menu: { [weak self] in
                             self?.prMenu(self?.prs?.mine ?? [], all: "https://github.com/pulls") ?? NSMenu()
-                        }, snap.mine.count, false),
+                        }, suffix: failing > 0 ? " · ✗\(failing)" : ""), snap.mine.count, false),
                         (.init(label: "To review", detail: "Open PRs where you are a requested reviewer, not yet approved") { [weak self] in
                             self?.prMenu(self?.prs?.toReview ?? [], all: "https://github.com/pulls/review-requested", reviews: true) ?? NSMenu()
                         }, snap.toReview.count, true),
@@ -618,12 +696,64 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         }
     }
 
-    var notifyReviewRequests: Bool { state.notifyReviewRequests ?? true }
+    // MARK: Settings
+
+    var settings: Settings {
+        get {
+            if let s = state.settings { return s }
+            var s = Settings()
+            if let old = state.notifyReviewRequests { s.notifyReviewRequests = old }
+            return s
+        }
+        set {
+            guard newValue != state.settings else { return }
+            state.settings = newValue
+            state.notifyReviewRequests = nil
+            if newValue.wantsNotifications { Notifier.shared.requestPermission() }
+            scheduleSave()
+        }
+    }
+
+    var notifyReviewRequests: Bool { settings.notifyReviewRequests }
 
     @objc func toggleReviewNotifications() {
-        state.notifyReviewRequests = !notifyReviewRequests
-        if notifyReviewRequests { Notifier.shared.requestPermission() }
-        scheduleSave()
+        settings.notifyReviewRequests.toggle()
+        settingsWindow?.load()
+    }
+
+    @objc func showSettings() {
+        if settingsWindow == nil {
+            settingsWindow = SettingsWindowController(get: { [weak self] in self?.settings ?? Settings() },
+                                                      set: { [weak self] in self?.settings = $0 })
+            settingsWindow?.window?.center()
+        }
+        settingsWindow?.load()
+        settingsWindow?.showWindow(nil)
+        settingsWindow?.window?.makeKeyAndOrderFront(nil)
+    }
+
+    /// Notifies when one of my PRs fails or passes CI, or gets approved / changes requested.
+    private func notifyMyPRChanges(_ snap: PRSnapshot) {
+        defer { prevMine = Dictionary(snap.mine.map { ($0.url, $0) }, uniquingKeysWith: { a, _ in a }) }
+        guard let prev = prevMine, settings.notifyMyPRs else { return }
+        for pr in snap.mine {
+            guard let old = prev[pr.url] else { continue }
+            let name = "\(pr.repo)#\(pr.number)"
+            if pr.ciFailed && !old.ciFailed {
+                Notifier.shared.post(id: "ci:" + pr.url, title: "✗ Checks failed", subtitle: name, body: pr.title, info: ["url": pr.url + "/checks"])
+            } else if pr.ci == "SUCCESS" && old.ci != "SUCCESS" && old.ci != nil {
+                Notifier.shared.post(id: "ci:" + pr.url, title: "✓ Checks passed", subtitle: name, body: pr.title, info: ["url": pr.url])
+            }
+            if pr.reviewDecision != old.reviewDecision {
+                switch pr.reviewDecision {
+                case "APPROVED":
+                    Notifier.shared.post(id: "review-state:" + pr.url, title: "Approved", subtitle: name, body: pr.title, info: ["url": pr.url])
+                case "CHANGES_REQUESTED":
+                    Notifier.shared.post(id: "review-state:" + pr.url, title: "Changes requested", subtitle: name, body: pr.title, info: ["url": pr.url])
+                default: break
+                }
+            }
+        }
     }
 
     /// Posts a notification for each review request that wasn't in the previous fetch.
@@ -650,10 +780,36 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             m.addItem(none)
         }
         for pr in list {
-            let title = "\(pr.repo)#\(pr.number)  \(pr.title)" + (pr.isDraft ? "  (draft)" : "")
-            let item = ClosureMenuItem(title) { Self.open(pr.url) }
-            item.toolTip = pr.url
-            m.addItem(item)
+            var title = "\(pr.repo)#\(pr.number)  \(pr.title)"
+            if !reviews {
+                title = pr.ciSymbol + "  " + title
+                if pr.reviewDecision == "APPROVED" { title += "  · approved" }
+                if pr.reviewDecision == "CHANGES_REQUESTED" { title += "  · changes requested" }
+            }
+            if pr.isDraft { title += "  (draft)" }
+            if reviews {
+                // Submenu: open it, or check it out in the project for that repo.
+                let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                let sub = NSMenu()
+                sub.autoenablesItems = false
+                sub.addItem(ClosureMenuItem("Open on GitHub") { Self.open(pr.url) })
+                let matches = state.folders.filter { gitInfo[$0.id]?.repo == pr.repo.lowercased() }
+                for f in matches {
+                    let fid = f.id
+                    sub.addItem(ClosureMenuItem("Check Out in \(f.name)") { [weak self] in self?.checkout(pr, inFolder: fid) })
+                }
+                if matches.isEmpty {
+                    let none = NSMenuItem(title: "No project is a clone of \(pr.repo)", action: nil, keyEquivalent: "")
+                    none.isEnabled = false
+                    sub.addItem(none)
+                }
+                item.submenu = sub
+                m.addItem(item)
+            } else {
+                let item = ClosureMenuItem(title) { Self.open(pr.url) }
+                item.toolTip = pr.ciFailed ? pr.url + " — checks failed" : pr.url
+                m.addItem(item)
+            }
         }
         m.addItem(.separator())
         m.addItem(ClosureMenuItem("Open on GitHub") { Self.open(all) })
@@ -664,6 +820,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             m.addItem(notify)
         }
         return m
+    }
+
+    /// Opens a "review #N" tab in the project and runs gh pr checkout there.
+    private func checkout(_ pr: PullRequest, inFolder fid: UUID) {
+        runInNewTab(folder: fid, title: "review #\(pr.number)", command: "gh pr checkout \(pr.number)")
+    }
+
+    func runInNewTab(folder fid: UUID, title: String, command: String) {
+        guard let fi = folderIndex(fid) else { return }
+        let t = TabModel(customTitle: title, cwd: state.folders[fi].path)
+        state.folders[fi].tabs.append(t)
+        state.folders[fi].selectedTabID = t.id
+        state.selectedFolderID = fid
+        refreshAll()
+        session(for: t).run(command: command)
     }
 
     private static func open(_ url: String) {
@@ -776,7 +947,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         refreshDevButton()
         if ticks % 5 == 0 { refreshDevices() }   // every ~10 s
         if ticks % 15 == 0 { saveScrollbacks(); refreshStatus() }   // every ~30 s
-        if ticks % 60 == 0 { refreshPRs() }   // every ~2 min
+        if ticks % max(30, settings.prPollMinutes * 30) == 0 { refreshPRs() }
+        if ticks % 5 == 0 { refreshGit() }        // every ~10 s
+        if ticks % 15 == 0 { checkAwsExpiry() }   // every ~30 s
+        refreshDevPorts()
+        var tabsChanged = false
+        for s in sessions.values {
+            let r = s.tickClaude()
+            guard r.changed else { continue }
+            tabsChanged = true
+            if s.claudeState == .waiting, let worked = r.workedFor, worked >= 8 { claudeIsWaiting(s, workedFor: worked) }
+        }
+        if tabsChanged { reloadTabBar() }
+        refreshSidebarIfNeeded()
     }
 
     func scheduleSave() {

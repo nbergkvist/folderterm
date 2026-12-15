@@ -2,74 +2,60 @@
 
 A macOS terminal that groups your shells by project. Each project in the sidebar has its own row of tabs, and everything comes back after a restart.
 
-![FolderTerm with five projects in the sidebar and three tabs open in acme-web](docs/screenshots/overview.png)
+![FolderTerm: projects with their branch and status in the sidebar, a running dev server on :5173, and Claude Code waiting in the components tab](docs/screenshots/overview.png)
 
 ## Features
 
-### Projects with their own tabs
+**Projects and tabs**
+- Each project in the sidebar has its own tabs. New tabs open where the current tab is.
+- A project shows its branch and git state: `±` changed files, `↑` commits to push, `↓` commits to pull.
+- Badges show what needs you: `▶ :5173` for a running dev server, `✻` while Claude Code works, `✻ waiting` when it waits for you.
+- ⌘P jumps to any project or tab by typing part of its name.
+- Close a project or tab with its ×, a middle-click, or ⇧⌘W / ⌘W.
 
-- The sidebar lists your projects. Each one points to a directory. New tabs start in the directory of the current tab, or in the project directory.
-- Switching projects swaps the whole tab row. You only see the shells of the current project.
-- Close a project with the × on its pill, a middle-click, ⇧⌘W, or right-click → **Close Project…**. You confirm first. FolderTerm never touches files on disk.
-- Right-click a project to rename it, change its directory, reveal it in Finder or move it up and down.
+**Dev servers**
+- **▶** in the status bar runs the `dev` or `start` script of the nearest `package.json`, with npm, pnpm, yarn or bun.
+- While it runs, click **↗ :port** to open it in the browser.
+- If a command fails because its port is in use, FolderTerm names the process that holds it and can stop it and retry.
 
-![The mobile-app project selected, showing its own two tabs](docs/screenshots/projects.png)
+**Status bar**
+- **node** turns yellow when the version does not match `.nvmrc`, `.node-version`, `.tool-versions` or `engines.node`.
+- **gh** shows your GitHub account.
+- **aws** shows the SSO profile and turns yellow when the session is about to end. Click it to log in.
+- **My PRs** shows the checks (✓ ✗ ●) and review state of your pull requests.
+- **To review** lists the pull requests that wait for you. Open one, or check it out in its project in one click.
+- Booted iOS simulators and Android emulators show on the right. Click one to shut it down.
 
-### Tabs
+**Notifications** (each one can be turned off in Settings, ⌘,)
+- A new review request, failing or passing checks, an approval or requested changes on your pull requests
+- Claude Code waits for you in a tab you are not looking at
+- A command that ran longer than 30 seconds finishes in the background
+- An AWS SSO session ends within 10 minutes
 
-- ⌘T opens a tab. You can also click **+** or double-click empty space in the tab bar.
-- Double-click a tab to rename it. Leave the name empty to go back to the automatic title.
-- Right-click a tab to move it left or right, or to another project.
-- Close a tab with its ×, a middle-click or ⌘W. Typing `exit` closes it too.
-
-### One-click dev server
-
-- The status bar finds the nearest `package.json` with a `dev` or `start` script.
-- It picks the package manager (npm, pnpm, yarn or bun) from the lockfile or the `packageManager` field.
-- Click **▶** to start the script in a dedicated **▶ dev** tab.
-- While the script runs, the button turns into a red **■**. Click it to stop the script.
-- ⌥⌘R starts and stops it from the keyboard.
-
-![The dev server running in its own tab, with a stop button in the status bar](docs/screenshots/dev-server.png)
-
-### Status bar
-
-- **node / gh / aws:** the Node version, GitHub account and AWS profile of the active shell. Click to refresh.
-- **My PRs / To review:** your open pull requests, and the ones that wait for your review. The counts come from the `gh` CLI. Click a count for the list, and click a pull request to open it on GitHub.
-- **Review notifications:** a macOS notification appears when a new pull request shows up in your review list. Click it to open the pull request. Turn it on or off in **FolderTerm → Notify About New Review Requests**, or in the **To review** menu. FolderTerm checks every two minutes.
-- **Simulators and emulators:** booted iOS simulators and running Android emulators show up on the right. Click one to shut it down. ⌥⌘K closes all of them.
-
-### Comes back where you left it
-
-FolderTerm saves your projects, tabs, working directories and the scrollback of every tab. After a quit or a reboot, each tab reopens in its last directory. Its old output shows above a `── restored ──` line.
-
-### Small things
-
-- ⇧⌘Space hides and shows FolderTerm from any app.
-- Closing the window only hides it. Your shells keep running until you quit.
-- ⌘F finds text in the scrollback, and ⌘K clears it.
-- The Option key types characters such as `@ [ ] { } |` on Nordic keyboards. This matches "Option sends: Normal" in iTerm2.
-- The colour scheme is Snazzy.
+**Also**
+- ⌘-click a path such as `src/app.ts:42:7` to open it in your editor (VS Code by default, or any command in Settings).
+- Projects, tabs, directories and scrollback come back after a quit or reboot.
+- ⇧⌘Space hides and shows FolderTerm from any app. Closing the window keeps your shells running.
 
 ## Keyboard shortcuts
 
 | Action | Shortcut |
 | --- | --- |
-| New tab | ⌘T |
-| New project | ⌘N |
-| Close tab | ⌘W |
-| Close project | ⇧⌘W |
+| New tab / new project | ⌘T / ⌘N |
+| Close tab / close project | ⌘W / ⇧⌘W |
+| Go to project or tab | ⌘P |
+| Next / previous tab | ⇧⌘] / ⇧⌘[ or ⌃Tab / ⌃⇧Tab |
+| Next / previous project | ⌥⌘↓ / ⌥⌘↑ |
+| Tab 1–8, last tab | ⌘1–⌘8, ⌘9 |
+| Project 1–9 | ⌃⌘1–⌃⌘9 |
 | Rename tab | ⇧⌘R |
-| Start/stop dev server | ⌥⌘R |
-| Next/previous tab | ⇧⌘] / ⇧⌘[, or ⌃Tab / ⌃⇧Tab |
-| Next/previous project | ⌥⌘↓ / ⌥⌘↑ |
-| Go to tab 1–8, last tab | ⌘1–⌘8, ⌘9 |
-| Go to project 1–9 | ⌃⌘1–⌃⌘9 |
-| Bigger/smaller/actual font size | ⌘+ / ⌘- / ⌘0 |
-| Find | ⌘F |
-| Clear buffer | ⌘K |
+| Start / stop dev server | ⌥⌘R |
+| Find / clear buffer | ⌘F / ⌘K |
+| Font size | ⌘+ / ⌘- / ⌘0 |
+| Settings | ⌘, |
 | Close all simulators & emulators | ⌥⌘K |
-| Hide/show FolderTerm | ⇧⌘Space |
+| Hide / show FolderTerm | ⇧⌘Space |
+| Open a file path | ⌘-click |
 
 ## Install
 
@@ -85,12 +71,12 @@ cd folderterm && ./build.sh
 
 `build.sh` builds a release version, packages it as `dist/FolderTerm.app` with ad-hoc signing, and copies it to `~/Applications`. Run it again after pulling changes, then quit and reopen FolderTerm.
 
-The `gh` and `aws` items need those CLIs installed. The pull request counts need `gh auth login`.
+The `gh` and `aws` items need those CLIs installed. The pull request features need `gh auth login`. The first time a notification is on, macOS asks you to allow notifications from FolderTerm.
 
 ## How it works
 
 - Terminal emulation comes from [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm).
-- For zsh, FolderTerm sets `ZDOTDIR` to its own startup files. They load your normal dotfiles unchanged. Then a prompt hook sends the directory and a few environment variables to the app. FolderTerm never edits your dotfiles.
+- For zsh, FolderTerm sets `ZDOTDIR` to its own startup files. They load your normal dotfiles unchanged. Hooks then report when a command starts and ends, and its exit status. They also send the directory and a few environment variables. FolderTerm never edits your dotfiles.
 - FolderTerm stores its state in `~/Library/Application Support/FolderTerm` (`state.json` plus one scrollback file per tab).
 
 For debugging, the binary also answers a few flags without opening a window:

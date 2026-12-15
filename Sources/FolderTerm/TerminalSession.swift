@@ -8,13 +8,37 @@ protocol TerminalSessionDelegate: AnyObject {
     func sessionCwdChanged(_ session: TerminalSession)
     func sessionEnded(_ session: TerminalSession)
     func sessionEnvChanged(_ session: TerminalSession)
+    func sessionCommandFinished(_ session: TerminalSession, command: String, status: Int32, duration: TimeInterval)
+    func sessionActivityChanged(_ session: TerminalSession)
+    func sessionBell(_ session: TerminalSession)
+    /// A ⌘-clicked link that isn't a URL. Return true if it was handled as a file.
+    func sessionOpenFileLink(_ session: TerminalSession, _ link: String) -> Bool
+}
+
+/// Terminal view that offers ⌘-clicked file paths to the app before treating them as URLs.
+final class FTTerminalView: LocalProcessTerminalView {
+    var onFileLink: ((String) -> Bool)?
+
+    override func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) {
+        let link = request.link
+        if !link.contains("://"), !link.hasPrefix("mailto:"), onFileLink?(link) == true { return }
+        super.requestOpenLink(source: source, request: request)
+    }
+}
+
+/// When the process last printed something. Written on SwiftTerm's I/O thread.
+final class OutputClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var last: CFAbsoluteTime = 0
+    func touch() { lock.lock(); last = CFAbsoluteTimeGetCurrent(); lock.unlock() }
+    var secondsSinceOutput: Double { lock.lock(); defer { lock.unlock() }; return CFAbsoluteTimeGetCurrent() - last }
 }
 
 /// One shell running in one terminal view. Lives as long as its tab.
 @MainActor
 final class TerminalSession: NSObject, LocalProcessTerminalViewDelegate {
     let tabID: UUID
-    let view: LocalProcessTerminalView
+    let view: FTTerminalView
     weak var delegate: TerminalSessionDelegate?
 
     private(set) var terminalTitle: String?
@@ -26,10 +50,20 @@ final class TerminalSession: NSObject, LocalProcessTerminalViewDelegate {
     private var pendingCommand: String?
     private var sawPrompt = false
 
+    /// The command running now, as typed (from the shell integration), and when it started.
+    private(set) var runningCommand: String?
+    private(set) var commandStart: Date?
+    private let clock = OutputClock()
+
+    enum ClaudeState { case working, waiting }
+    /// Set while Claude Code runs in this tab: working while it prints, waiting when it has gone quiet.
+    private(set) var claudeState: ClaudeState?
+    private var workingSince: Date?
+
     init(tabID: UUID, cwd: String, fontSize: CGFloat) {
         self.tabID = tabID
         self.cwd = cwd
-        self.view = LocalProcessTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        self.view = FTTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
         super.init()
         Theme.apply(to: view, fontSize: fontSize)
         // Match iTerm2 "Option key sends: Normal" so Option+key still types @ [ ] { } | etc.
@@ -37,14 +71,70 @@ final class TerminalSession: NSObject, LocalProcessTerminalViewDelegate {
         view.optionAsMetaKeyForFunctionalKeys = true
         view.processDelegate = self
         oscObservation = view.observeOscEvents(codes: [ShellIntegration.oscCode]) { [weak self] event in
-            let env = ShellIntegration.parse(event.payload)
+            let command = ShellIntegration.parseCommand(event.payload)
+            let env = command == nil ? ShellIntegration.parse(event.payload) : [:]
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.receive(env: env) }
+                MainActor.assumeIsolated {
+                    if let command { self?.commandStarted(command) } else { self?.receive(env: env) }
+                }
             }
+        }
+        let clock = self.clock
+        view.setProcessOutputHandler { clock.touch() }
+        view.onFileLink = { [weak self] link in
+            guard let self else { return false }
+            return self.delegate?.sessionOpenFileLink(self, link) ?? false
         }
     }
 
-    private func receive(env: [String: String]) {
+    private func commandStarted(_ command: String) {
+        runningCommand = command
+        commandStart = Date()
+        if Self.isClaude(command) {
+            claudeState = .working
+            workingSince = Date()
+            delegate?.sessionActivityChanged(self)
+        }
+    }
+
+    /// `claude …`, possibly after VAR=value assignments, or `npx @anthropic-ai/claude-code`.
+    static func isClaude(_ command: String) -> Bool {
+        let words = command.split(separator: " ").map(String.init).drop { $0.contains("=") && !$0.hasPrefix("-") }
+        guard let first = words.first else { return false }
+        if (first as NSString).lastPathComponent == "claude" { return true }
+        return ["npx", "bunx", "pnpx"].contains(first) && words.contains { $0.contains("claude-code") }
+    }
+
+    /// Moves Claude between working and waiting based on output. Returns true when the state changed,
+    /// and how long it had been working when it just went quiet.
+    func tickClaude() -> (changed: Bool, workedFor: TimeInterval?) {
+        guard let state = claudeState else { return (false, nil) }
+        let quietFor: Double = 2.5
+        let new: ClaudeState = clock.secondsSinceOutput < quietFor ? .working : .waiting
+        guard new != state else { return (false, nil) }
+        claudeState = new
+        if new == .working {
+            workingSince = Date()
+            return (true, nil)
+        }
+        let worked = workingSince.map { Date().timeIntervalSince($0) - quietFor }
+        workingSince = nil
+        return (true, worked)
+    }
+
+    private func receive(env reported: [String: String]) {
+        var env = reported
+        let status = env.removeValue(forKey: "FT_STATUS")   // exit status, not part of the environment
+        if let status, let start = commandStart, let command = runningCommand {
+            runningCommand = nil
+            commandStart = nil
+            let wasClaude = claudeState != nil
+            claudeState = nil
+            workingSince = nil
+            delegate?.sessionCommandFinished(self, command: command, status: Int32(status) ?? 0,
+                                             duration: Date().timeIntervalSince(start))
+            if wasClaude { delegate?.sessionActivityChanged(self) }
+        }
         let changed = env != shellEnv
         shellEnv = env
         sawPrompt = true
@@ -193,6 +283,10 @@ final class TerminalSession: NSObject, LocalProcessTerminalViewDelegate {
         guard let directory, let url = URL(string: directory), url.isFileURL else { return }
         cwd = url.path
         delegate?.sessionCwdChanged(self)
+    }
+
+    func bellRang(source: LocalProcessTerminalView, style: BellStyle) {
+        delegate?.sessionBell(self)
     }
 
     func processTerminated(source: TerminalView, exitCode: Int32?) {

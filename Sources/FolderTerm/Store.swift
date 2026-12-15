@@ -23,7 +23,9 @@ struct AppState: Codable {
     var folders: [FolderModel] = []
     var selectedFolderID: UUID?
     var fontSize: Double = Double(Theme.defaultFontSize)
-    /// Notify when a new review request appears. nil = on. (Optional so older state.json files still load.)
+    /// Preferences. Optional so older state.json files still load.
+    var settings: Settings?
+    /// Replaced by settings.notifyReviewRequests; read once to carry the old choice over.
     var notifyReviewRequests: Bool?
     /// Review requests already seen, so only new ones notify. nil until the first successful fetch.
     var seenReviewPRs: [String]?

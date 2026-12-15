@@ -40,11 +40,18 @@ enum ShellIntegration {
             ".zprofile": source(".zprofile"),
             ".zshrc": """
                 \(source(".zshrc"))
+                # Runs first in precmd, so $? is still the last command's exit status.
+                _foldterm_status() { _ft_status=$? }
                 _foldterm_report() {
-                  builtin printf '\\e]\(oscCode);%s\\a' "\(payload)"
+                  builtin printf '\\e]\(oscCode);%s\\a' "FT_STATUS=${_ft_status}\(separator)\(payload)"
                 }
-                typeset -ga precmd_functions
-                precmd_functions+=(_foldterm_report)
+                # Tells the app which command started (for timing, Claude Code and port-conflict checks).
+                _foldterm_preexec() {
+                  builtin printf '\\e]\(oscCode);\(commandPrefix)%s\\a' "${1//[[:cntrl:]]/ }"
+                }
+                typeset -ga precmd_functions preexec_functions
+                precmd_functions=(_foldterm_status $precmd_functions _foldterm_report)
+                preexec_functions+=(_foldterm_preexec)
                 """,
             ".zlogin": """
                 \(source(".zlogin"))
@@ -63,6 +70,14 @@ enum ShellIntegration {
         guard (shell as NSString).lastPathComponent == "zsh" else { return [:] }
         return ["ZDOTDIR": zshDir.path,
                 "FOLDERTERM_USER_ZDOTDIR": base["ZDOTDIR"] ?? NSHomeDirectory()]
+    }
+
+    /// Marks the "command started" report; the rest of the payload is the command line as typed.
+    static let commandPrefix = "FT_CMD="
+
+    static func parseCommand(_ payload: [UInt8]) -> String? {
+        guard let s = String(bytes: payload, encoding: .utf8), s.hasPrefix(commandPrefix) else { return nil }
+        return String(s.dropFirst(commandPrefix.count))
     }
 
     static func parse(_ payload: [UInt8]) -> [String: String] {
