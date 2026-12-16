@@ -669,7 +669,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     func refreshPRs() {
         guard !prFetchRunning else { return }
         prFetchRunning = true
-        probe.pullRequests(env: currentSession?.effectiveEnv ?? [:]) { [weak self] snap in
+        probe.pullRequests(env: currentSession?.effectiveEnv ?? [:], includeTeams: settings.includeTeamReviews) { [weak self] snap in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self else { return }
@@ -818,6 +818,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             let notify = ClosureMenuItem("Notify About New Review Requests") { [weak self] in self?.toggleReviewNotifications() }
             notify.state = notifyReviewRequests ? .on : .off
             m.addItem(notify)
+            let teams = ClosureMenuItem("Include Team Review Requests") { [weak self] in
+                self?.settings.includeTeamReviews.toggle()
+                self?.settingsWindow?.load()
+                self?.refreshPRs()
+            }
+            teams.state = settings.includeTeamReviews ? .on : .off
+            m.addItem(teams)
         }
         return m
     }
