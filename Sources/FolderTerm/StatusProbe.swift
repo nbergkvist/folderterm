@@ -202,29 +202,32 @@ final class StatusProbe: @unchecked Sendable {
 
     /// Open PRs you authored, and open PRs where you are a requested reviewer and that are not approved yet.
     /// Calls back with nil when gh is missing, not logged in, or the request fails.
-    func pullRequests(env: [String: String], completion: @escaping @Sendable (PRSnapshot?) -> Void) {
+    func pullRequests(env: [String: String], includeTeams: Bool = true, completion: @escaping @Sendable (PRSnapshot?) -> Void) {
         queue.async {
-            completion(self.fetchPullRequests(env))
+            completion(self.fetchPullRequests(env, includeTeams: includeTeams))
         }
     }
 
-    private static let prQuery = """
+    private static func prQuery(includeTeams: Bool) -> String {
+        let qualifier = includeTeams ? "review-requested" : "user-review-requested"
+        return """
     query {
       mine: search(query: "is:open is:pr author:@me archived:false sort:updated-desc", type: ISSUE, first: 50) { ...prs }
-      review: search(query: "is:open is:pr user-review-requested:@me archived:false sort:updated-desc", type: ISSUE, first: 50) { ...prs }
+      review: search(query: "is:open is:pr \(qualifier):@me archived:false sort:updated-desc", type: ISSUE, first: 50) { ...prs }
     }
     fragment prs on SearchResultItemConnection {
       nodes { ... on PullRequest { number title url isDraft reviewDecision repository { nameWithOwner }
         commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } }
     }
     """
+    }
 
-    private func fetchPullRequests(_ env: [String: String]) -> PRSnapshot? {
+    private func fetchPullRequests(_ env: [String: String], includeTeams: Bool) -> PRSnapshot? {
         var env = env
         // The app may be launched without a shell PATH; look in the usual places too.
         env["PATH"] = (env["PATH"].map { $0 + ":" } ?? "") + "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
         guard let gh = which("gh", env),
-              let res = run(gh, ["api", "graphql", "-f", "query=\(Self.prQuery)"], env: env, timeout: 20),
+              let res = run(gh, ["api", "graphql", "-f", "query=\(Self.prQuery(includeTeams: includeTeams))"], env: env, timeout: 20),
               res.status == 0,
               let json = (try? JSONSerialization.jsonObject(with: Data(res.out.utf8))) as? [String: Any],
               let data = json["data"] as? [String: Any] else { return nil }
